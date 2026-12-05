@@ -118,14 +118,14 @@
         <option value="codetabs">CodeTabs (直接中継)</option>
         <option value="direct">直接Fetch (CORS許可サイト用)</option>
       </select>
-      <input id="targetUrl" type="text" placeholder="https://example.com" value="https://example.com">
+      <input id="targetUrl" type="text" placeholder="https://scratch.mit.edu" value="https://scratch.mit.edu">
       <button id="loadBtn" type="button">読み込み</button>
       <button id="viewPreviewBtn" class="secondary active" type="button">プレビュー</button>
       <button id="viewSourceBtn" class="secondary" type="button">ソースコード</button>
     </div>
     <div class="status">
       <span id="statusText">URLを入力して「読み込み」を押してください。</span>
-      <span>※ ログイン情報などの機密データは入力しないでください</span>
+      <span>※ タイムアウト: 10秒 / 機密情報は入力しないでください</span>
     </div>
   </header>
 
@@ -143,6 +143,8 @@
     const statusText = document.getElementById("statusText");
     const previewFrame = document.getElementById("previewFrame");
     const sourceView = document.getElementById("sourceView");
+
+    let activeController = null;
 
     function normalizeUrl(raw) {
       const trimmed = raw.trim();
@@ -225,16 +227,28 @@
         return;
       }
 
+      if (activeController) {
+        activeController.abort();
+      }
+      const controller = new AbortController();
+      activeController = controller;
+
+      const timeoutId = setTimeout(() => {
+        controller.abort();
+      }, 10000);
+
       targetUrlInput.value = targetUrl;
       const relayType = relaySelect.value;
       const req = buildRelayRequest(relayType, targetUrl);
 
-      statusText.textContent = "取得中: " + targetUrl;
+      statusText.textContent = "取得中 (" + relayType + "): " + targetUrl;
 
       try {
-        const response = await fetch(req.url);
+        const response = await fetch(req.url, { signal: controller.signal });
+        clearTimeout(timeoutId);
+
         if (!response.ok) {
-          throw new Error("HTTPステータス " + response.status);
+          throw new Error("HTTPステータス " + response.status + " " + response.statusText);
         }
 
         let contentText = "";
@@ -245,14 +259,26 @@
           contentText = await response.text();
         }
 
+        if (!contentText) {
+          throw new Error("空のレスポンスが返りました");
+        }
+
         sourceView.textContent = contentText;
         const rewritten = rewriteHtmlForPreview(contentText, targetUrl);
         previewFrame.srcdoc = rewritten;
 
         statusText.textContent = "読み込み完了 (" + contentText.length.toLocaleString() + " 文字) - " + targetUrl;
       } catch (error) {
-        statusText.textContent = "読み込み失敗: " + error.message + "（別の中継プロキシを試してください）";
-        sourceView.textContent = "エラー詳細:\n" + String(error);
+        clearTimeout(timeoutId);
+        const reason = error.name === "AbortError"
+          ? "10秒以内に応答がありませんでした（タイムアウト）"
+          : error.message;
+        statusText.textContent = "取得失敗 (" + relayType + "): " + reason;
+        sourceView.textContent = "エラー詳細:\n中継先: " + req.url + "\n内容: " + String(error);
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
     }
 

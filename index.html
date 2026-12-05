@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Web Resource Proxy Viewer</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input[type="text"], select {
+      background: #020617;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 14px;
+    }
+    #targetUrl {
+      flex: 1;
+      min-width: 240px;
+    }
+    button {
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover {
+      background: var(--accent-hover);
+    }
+    button.secondary {
+      background: #1e293b;
+      border: 1px solid var(--border);
+    }
+    button.secondary.active {
+      background: #334155;
+      border-color: var(--accent);
+    }
+    .status {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    main {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+    }
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: #ffffff;
+    }
+    pre {
+      margin: 0;
+      padding: 16px;
+      width: 100%;
+      height: 100%;
+      overflow: auto;
+      background: #020617;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <select id="relaySelect" title="中継プロキシの選択">
+        <option value="allorigins">AllOrigins (JSON中継)</option>
+        <option value="corsproxy">corsproxy.io (直接中継)</option>
+        <option value="codetabs">CodeTabs (直接中継)</option>
+        <option value="direct">直接Fetch (CORS許可サイト用)</option>
+      </select>
+      <input id="targetUrl" type="text" placeholder="https://example.com" value="https://example.com">
+      <button id="loadBtn" type="button">読み込み</button>
+      <button id="viewPreviewBtn" class="secondary active" type="button">プレビュー</button>
+      <button id="viewSourceBtn" class="secondary" type="button">ソースコード</button>
+    </div>
+    <div class="status">
+      <span id="statusText">URLを入力して「読み込み」を押してください。</span>
+      <span>※ ログイン情報などの機密データは入力しないでください</span>
+    </div>
+  </header>
+
+  <main>
+    <iframe id="previewFrame" sandbox="allow-forms allow-scripts allow-popups"></iframe>
+    <pre id="sourceView"></pre>
+  </main>
+
+  <script>
+    const relaySelect = document.getElementById("relaySelect");
+    const targetUrlInput = document.getElementById("targetUrl");
+    const loadBtn = document.getElementById("loadBtn");
+    const viewPreviewBtn = document.getElementById("viewPreviewBtn");
+    const viewSourceBtn = document.getElementById("viewSourceBtn");
+    const statusText = document.getElementById("statusText");
+    const previewFrame = document.getElementById("previewFrame");
+    const sourceView = document.getElementById("sourceView");
+
+    function normalizeUrl(raw) {
+      const trimmed = raw.trim();
+      if (!trimmed) return "";
+      if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      return "https://" + trimmed;
+    }
+
+    function buildRelayRequest(relayType, targetUrl) {
+      const encoded = encodeURIComponent(targetUrl);
+      if (relayType === "allorigins") {
+        return {
+          url: "https://api.allorigins.win/get?url=" + encoded,
+          isJsonWrapper: true
+        };
+      }
+      if (relayType === "corsproxy") {
+        return {
+          url: "https://corsproxy.io/?" + encoded,
+          isJsonWrapper: false
+        };
+      }
+      if (relayType === "codetabs") {
+        return {
+          url: "https://api.codetabs.com/v1/proxy?quest=" + encoded,
+          isJsonWrapper: false
+        };
+      }
+      return {
+        url: targetUrl,
+        isJsonWrapper: false
+      };
+    }
+
+    function rewriteHtmlForPreview(htmlText, baseUrl) {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(htmlText, "text/html");
+
+      let baseEl = doc.querySelector("base");
+      if (!baseEl) {
+        baseEl = doc.createElement("base");
+        doc.head.prepend(baseEl);
+      }
+      baseEl.setAttribute("href", baseUrl);
+
+      doc.querySelectorAll("a[href]").forEach((anchor) => {
+        const href = anchor.getAttribute("href");
+        if (!href || href.startsWith("#") || href.startsWith("javascript:")) return;
+        try {
+          const resolved = new URL(href, baseUrl).href;
+          anchor.setAttribute("href", resolved);
+          anchor.setAttribute("data-proxy-link", resolved);
+        } catch (e) {
+          // 無効なURLはそのままにする
+        }
+      });
+
+      const bridgeScript = doc.createElement("script");
+      bridgeScript.textContent = `
+        document.addEventListener("click", function(ev) {
+          const link = ev.target.closest("a[data-proxy-link]");
+          if (link) {
+            ev.preventDefault();
+            window.parent.postMessage({
+              type: "PROXY_NAVIGATE",
+              url: link.getAttribute("data-proxy-link")
+            }, "*");
+          }
+        });
+      `;
+      doc.body.appendChild(bridgeScript);
+
+      return "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+    }
+
+    async function fetchThroughProxy(rawUrl) {
+      const targetUrl = normalizeUrl(rawUrl);
+      if (!targetUrl) {
+        statusText.textContent = "有効なURLを入力してください。";
+        return;
+      }
+
+      targetUrlInput.value = targetUrl;
+      const relayType = relaySelect.value;
+      const req = buildRelayRequest(relayType, targetUrl);
+
+      statusText.textContent = "取得中: " + targetUrl;
+
+      try {
+        const response = await fetch(req.url);
+        if (!response.ok) {
+          throw new Error("HTTPステータス " + response.status);
+        }
+
+        let contentText = "";
+        if (req.isJsonWrapper) {
+          const data = await response.json();
+          contentText = data.contents || "";
+        } else {
+          contentText = await response.text();
+        }
+
+        sourceView.textContent = contentText;
+        const rewritten = rewriteHtmlForPreview(contentText, targetUrl);
+        previewFrame.srcdoc = rewritten;
+
+        statusText.textContent = "読み込み完了 (" + contentText.length.toLocaleString() + " 文字) - " + targetUrl;
+      } catch (error) {
+        statusText.textContent = "読み込み失敗: " + error.message + "（別の中継プロキシを試してください）";
+        sourceView.textContent = "エラー詳細:\n" + String(error);
+      }
+    }
+
+    loadBtn.addEventListener("click", () => {
+      fetchThroughProxy(targetUrlInput.value);
+    });
+
+    targetUrlInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        fetchThroughProxy(targetUrlInput.value);
+      }
+    });
+
+    viewPreviewBtn.addEventListener("click", () => {
+      previewFrame.style.display = "block";
+      sourceView.style.display = "none";
+      viewPreviewBtn.classList.add("active");
+      viewSourceBtn.classList.remove("active");
+    });
+
+    viewSourceBtn.addEventListener("click", () => {
+      previewFrame.style.display = "none";
+      sourceView.style.display = "block";
+      viewSourceBtn.classList.add("active");
+      viewPreviewBtn.classList.remove("active");
+    });
+
+    window.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.type === "PROXY_NAVIGATE" && ev.data.url) {
+        fetchThroughProxy(ev.data.url);
+      }
+    });
+  </script>
+</body>
+</html>
